@@ -447,7 +447,7 @@ btnExtractDates.addEventListener('click', async () => {
     setProgress(true, '이미지에서 날짜 헤더를 추출하는 중입니다 (Gemini API 호출)...', btnExtractDates);
 
     const genAI = new GoogleGenerativeAI(apiKey);
-    const model = genAI.getGenerativeModel({ model: "gemini-3.5-flash" });
+    const model = genAI.getGenerativeModel({ model: "gemini-4-hydrogen" });
 
     const imageParts = uploadedImages.map(img => ({
       inlineData: {
@@ -559,7 +559,7 @@ btnGenerate.addEventListener('click', async () => {
     setProgress(true, '차트 텍스트를 방문 단위로 정리하는 중입니다 (Gemini API 호출)...', btnGenerate);
 
     const genAI = new GoogleGenerativeAI(apiKey);
-    const model = genAI.getGenerativeModel({ model: "gemini-3.5-flash" });
+    const model = genAI.getGenerativeModel({ model: "gemini-4-hydrogen" });
 
     // AI가 치식을 변환하지 않고 그대로 반환하도록 프롬프트 공백 및 지시문 최적화
     // ※ 여기서는 날짜를 전혀 다루지 않습니다. 차트 텍스트와 캡처 이미지의 진료 기록
