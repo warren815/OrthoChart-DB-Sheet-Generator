@@ -33,6 +33,7 @@
       
       <div class="sidebar-section">
         <h3>🔑 Gemini API 설정</h3>
+        <p class="section-desc">"AI로 짧게 줄이기"나 "AI로 날짜 추출"을 쓸 때만 필요합니다.</p>
         <div class="input-group">
           <label for="api-key">Gemini API Key</label>
           <input type="password" id="api-key" placeholder="AIZA... 입력" />
@@ -100,9 +101,13 @@
             <textarea id="chart-text" placeholder="여기에 EMR에서 복사한 차트 텍스트 전체를 붙여넣으세요..."></textarea>
           </div>
 
-          <!-- Step 1: Extract date headers only -->
+          <!-- Step 1: Extract date headers only (local OCR by default) -->
           <button id="btn-extract-dates" class="btn btn-primary">
-            <span class="btn-text">1단계: 날짜 헤더 추출</span>
+            <span class="btn-text">1단계: 날짜 헤더 추출 (PC에서 처리)</span>
+            <span class="loader hidden"></span>
+          </button>
+          <button id="btn-extract-dates-ai" class="btn btn-secondary" type="button">
+            <span class="btn-text">AI로 날짜 추출 (캡처가 Google로 전송됨)</span>
             <span class="loader hidden"></span>
           </button>
 
@@ -114,7 +119,11 @@
             <button type="button" id="btn-add-date" class="btn btn-secondary" style="margin-top:8px;">+ 날짜 추가</button>
           </div>
 
-          <!-- Step 2: Action Button -->
+          <!-- Step 2: local rule-based parsing + optional AI shortening -->
+          <div class="checkbox-group">
+            <input type="checkbox" id="use-ai-shorten" checked>
+            <label for="use-ai-shorten">AI로 짧게 줄이기 (PC에서 정리한 진료 내용만 Google로 전송, 날짜·이미지·예진자 제외)</label>
+          </div>
           <button id="btn-generate" class="btn btn-primary" disabled>
             <span class="btn-text">2단계: DB sheet 생성 (확정된 날짜 사용)</span>
             <span class="loader hidden"></span>
