@@ -2,6 +2,7 @@ import { GoogleGenerativeAI } from 'https://esm.run/@google/generative-ai@0.21.0
 import * as docx from 'docx';
 import { extractDatesFromImages } from './src/dateOcr.js';
 import { parseChartText, sameToothTags } from './src/textRules.js';
+import { sortByFileName } from './src/imageOrder.js';
 
 // State variables
 let uploadedImages = []; // Array of { name, base64, type }
@@ -228,16 +229,13 @@ imageInput.addEventListener('change', (e) => {
 });
 
 // Process and compress uploaded image files
-function handleImageFiles(files) {
-  Array.from(files).forEach(file => {
-    if (!file.type.startsWith('image/')) {
-      alert('이미지 파일만 업로드할 수 있습니다.');
-      return;
-    }
-
+function readImageFile(file) {
+  return new Promise((resolve, reject) => {
     const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`${file.name}을 읽지 못했습니다.`));
     reader.onload = (e) => {
       const img = new Image();
+      img.onerror = () => reject(new Error(`${file.name}을 이미지로 열지 못했습니다.`));
       img.onload = () => {
         const canvas = document.createElement('canvas');
         let width = img.width;
@@ -267,7 +265,7 @@ function handleImageFiles(files) {
         const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
         const base64 = dataUrl.split(',')[1];
 
-        const imageItem = {
+        resolve({
           id: Date.now() + Math.random().toString(36).substr(2, 5),
           name: file.name,
           base64: base64,
@@ -275,9 +273,7 @@ function handleImageFiles(files) {
           dataUrl: dataUrl,
           // 로컬 OCR은 압축 전 원본을 사용합니다 (압축본은 숫자 오인식이 생길 수 있음).
           originalDataUrl: e.target.result
-        };
-        uploadedImages.push(imageItem);
-        renderImagePreviews();
+        });
       };
       img.src = e.target.result;
     };
@@ -285,12 +281,30 @@ function handleImageFiles(files) {
   });
 }
 
+// 여러 장을 동시에 읽으면 끝나는 순서가 매번 달라지므로, 모두 읽은 뒤
+// 파일 이름의 숫자 순서(0.png, 1.png, 2.png ... 10.png)로 정렬해서 넣습니다.
+async function handleImageFiles(files) {
+  const imageFiles = Array.from(files).filter(file => file.type.startsWith('image/'));
+  if (imageFiles.length < files.length) {
+    alert('이미지 파일만 업로드할 수 있습니다. 이미지가 아닌 파일은 건너뛰었습니다.');
+  }
+  try {
+    const items = await Promise.all(imageFiles.map(readImageFile));
+    uploadedImages = sortByFileName(uploadedImages.concat(items));
+    renderImagePreviews();
+  } catch (err) {
+    console.error(err);
+    alert(err.message);
+  }
+}
+
 // Render image thumbnails in preview grid
 function renderImagePreviews() {
   previewGrid.innerHTML = '';
-  uploadedImages.forEach((img) => {
+  uploadedImages.forEach((img, idx) => {
     const card = document.createElement('div');
     card.className = 'preview-card';
+    card.title = `${idx + 1}번째로 읽음`;
 
     const imgEl = document.createElement('img');
     imgEl.src = img.dataUrl;
@@ -298,7 +312,7 @@ function renderImagePreviews() {
 
     const nameEl = document.createElement('div');
     nameEl.className = 'image-name';
-    nameEl.innerText = img.name;
+    nameEl.innerText = `${idx + 1}. ${img.name}`;
 
     const removeBtn = document.createElement('button');
     removeBtn.className = 'btn-remove-img';
@@ -504,9 +518,15 @@ btnExtractDates.addEventListener('click', async () => {
     dateReviewSection.style.display = 'block';
     setProgress(false, '', btnExtractDates);
 
+    const notes = [];
     if (unreadable.length > 0) {
-      alert(`날짜 ${dates.length}건 중 ${unreadable.length}건(${unreadable.map(i => i + 1).join(', ')}번째)을 읽지 못해 빈칸으로 두었습니다. 캡처를 보고 직접 입력해주세요.`);
+      notes.push(`날짜 ${dates.length}건 중 ${unreadable.length}건(${unreadable.map(i => i + 1).join(', ')}번째)을 읽지 못해 빈칸으로 두었습니다. 캡처를 보고 직접 입력해주세요.`);
     }
+    const outOfOrder = findDateAnomalies(dates.map(date => ({ date })));
+    if (outOfOrder.length > 0) {
+      notes.push(`날짜가 오름차순이 아닌 곳이 ${outOfOrder.length}곳(${outOfOrder.map(a => a.index + 1).join(', ')}번째) 있습니다. 캡처 파일 이름이 기록 순서대로 번호가 붙어 있는지(0.png, 1.png ...) 확인해주세요.`);
+    }
+    if (notes.length > 0) alert(notes.join('\n\n'));
   } catch (error) {
     console.error(error);
     setProgress(false, '', btnExtractDates);
