@@ -1,5 +1,7 @@
 import { GoogleGenerativeAI } from 'https://esm.run/@google/generative-ai@0.21.0';
 import * as docx from 'docx';
+import { extractDatesFromImages } from './src/dateOcr.js';
+import { parseChartText, sameToothTags } from './src/textRules.js';
 
 // State variables
 let uploadedImages = []; // Array of { name, base64, type }
@@ -24,6 +26,8 @@ const progressLog = document.getElementById('progress-log');
 const progressText = document.getElementById('progress-text');
 
 const btnExtractDates = document.getElementById('btn-extract-dates');
+const btnExtractDatesAI = document.getElementById('btn-extract-dates-ai');
+const useAiShortenCheckbox = document.getElementById('use-ai-shorten');
 const dateReviewSection = document.getElementById('date-review-section');
 const dateReviewDesc = document.getElementById('date-review-desc');
 const dateListContainer = document.getElementById('date-list');
@@ -268,7 +272,9 @@ function handleImageFiles(files) {
           name: file.name,
           base64: base64,
           type: 'image/jpeg',
-          dataUrl: dataUrl
+          dataUrl: dataUrl,
+          // 로컬 OCR은 압축 전 원본을 사용합니다 (압축본은 숫자 오인식이 생길 수 있음).
+          originalDataUrl: e.target.result
         };
         uploadedImages.push(imageItem);
         renderImagePreviews();
@@ -334,13 +340,14 @@ function setProgress(show, text = '', targetBtn = btnGenerate) {
     progressLog.classList.remove('hidden');
     progressText.innerText = text;
     // 진행 중에는 다른 단계 버튼도 눌리지 않게 막습니다.
-    [btnExtractDates, btnGenerate].forEach(b => { if (b !== targetBtn) b.disabled = true; });
+    [btnExtractDates, btnExtractDatesAI, btnGenerate].forEach(b => { if (b !== targetBtn) b.disabled = true; });
   } else {
     targetBtn.disabled = false;
     targetBtn.querySelector('.btn-text').classList.remove('hidden');
     targetBtn.querySelector('.loader').classList.add('hidden');
     progressLog.classList.add('hidden');
     btnExtractDates.disabled = false;
+    btnExtractDatesAI.disabled = false;
     // btnGenerate는 확정된 날짜가 있을 때만 다시 활성화합니다.
     btnGenerate.disabled = confirmedDates.length === 0;
   }
@@ -423,9 +430,95 @@ function mergeDatesAndBlocks(dates, blocks) {
 }
 
 // =====================================================================================
-// 1단계: 이미지에서 날짜 헤더만 추출
+// (선택) PC에서 정리한 블록을 Gemini로 짧게 줄이기
+// 보내는 것은 parseChartText()가 만든 블록 텍스트뿐입니다. 날짜, 캡처 이미지,
+// 예진자/주치의 줄은 보내지 않습니다. 블록 개수와 순서는 바꾸지 않게 하고,
+// 결과의 치식 태그는 호출한 쪽에서 원본과 대조합니다.
+// =====================================================================================
+async function shortenBlocksWithAI(apiKey, blocks) {
+  const genAI = new GoogleGenerativeAI(apiKey);
+  const model = genAI.getGenerativeModel({
+    model: "gemini-4-hydrogen",
+    generationConfig: { responseMimeType: 'application/json' },
+  });
+
+  const prompt = `
+당신은 한국 치과 교정과의 숙련된 임상 기록 정리 전문가입니다.
+아래 JSON 배열의 각 항목은 이미 방문 단위로 나누고 S)/O)/Tx)/N)/NN) 형식으로 정리한 진료 기록입니다.
+각 항목을 손글씨 'Debonding Sheet(DB Sheet)'처럼 짧게 줄여주세요.
+
+■ 규칙
+- 항목 개수와 순서를 절대 바꾸지 마세요. 입력이 ${blocks.length}개면 출력도 정확히 ${blocks.length}개입니다. 항목을 합치거나 나누지 마세요.
+- 줄 앞의 라벨(S) O) Tx) N) NN) C.C) PI) [Tx Plan])은 그대로 두세요. 내용이 없는 라벨만 지울 수 있습니다.
+- 줄글 금지. 짧은 키워드/구절 위주. 존댓말 어미는 "~함", "~원함", "~예정" 같은 메모체로.
+- 치식 표기(예: {치식:7|||}, {치식:4|4|4|4})는 중괄호까지 원본 그대로, 하나도 빠뜨리거나 바꾸지 마세요.
+- 교정 약어 유지(NT, SS, TMA, PC, fig, el, bkt, del, imp, r/v, NiTi 등). 숫자·와이어 규격·단위는 바꾸지 마세요.
+- 첫 방문의 [Problem list]와 객관적 소견의 진단 수치는 줄이지 말고 그대로 두세요.
+- 원문에 없는 내용은 추가하지 마세요.
+
+■ 입력
+${JSON.stringify(blocks)}
+
+■ 출력 (순수 JSON만):
+{ "blocks": ["...", "..."] }
+`;
+
+  const result = await generateContentWithRetry(model, [prompt]);
+  let text = result.response.text().trim();
+  if (text.startsWith('```')) text = text.replace(/^```(json)?/, '').replace(/```$/, '').trim();
+
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    throw new Error('AI가 올바른 JSON을 반환하지 않았습니다.');
+  }
+  if (!Array.isArray(parsed.blocks) || parsed.blocks.length !== blocks.length) {
+    throw new Error(`AI가 블록 개수를 바꿨습니다 (입력 ${blocks.length}개, 출력 ${Array.isArray(parsed.blocks) ? parsed.blocks.length : 0}개).`);
+  }
+  return parsed.blocks;
+}
+
+// =====================================================================================
+// 1단계 (기본): 이 PC 안에서 OCR로 날짜 헤더 추출 — 이미지가 외부로 나가지 않습니다.
 // =====================================================================================
 btnExtractDates.addEventListener('click', async () => {
+  if (uploadedImages.length === 0) {
+    alert('날짜 분석을 위해 차트 캡처 이미지를 1개 이상 업로드해주세요.');
+    return;
+  }
+
+  try {
+    setProgress(true, 'OCR 엔진을 준비하는 중입니다...', btnExtractDates);
+    const { dates, unreadable } = await extractDatesFromImages(
+      uploadedImages.map(img => img.originalDataUrl || img.dataUrl),
+      (msg) => { progressText.innerText = msg; }
+    );
+
+    if (dates.length === 0) {
+      throw new Error('캡처에서 날짜 헤더 바를 찾지 못했습니다. EMR 화면 색이 다르면 src/dateOcr.js의 HEADER_COLOR를 조정해야 합니다.');
+    }
+
+    confirmedDates = dates;
+    renderDateList();
+    dateReviewSection.style.display = 'block';
+    setProgress(false, '', btnExtractDates);
+
+    if (unreadable.length > 0) {
+      alert(`날짜 ${dates.length}건 중 ${unreadable.length}건(${unreadable.map(i => i + 1).join(', ')}번째)을 읽지 못해 빈칸으로 두었습니다. 캡처를 보고 직접 입력해주세요.`);
+    }
+  } catch (error) {
+    console.error(error);
+    setProgress(false, '', btnExtractDates);
+    alert('날짜 추출 중 오류가 발생했습니다: ' + error.message);
+  }
+});
+
+// =====================================================================================
+// 1단계 (선택): Gemini로 날짜 헤더 추출 — 캡처 이미지가 Google로 전송됩니다.
+// =====================================================================================
+btnExtractDatesAI.addEventListener('click', async () => {
+  if (!confirm('캡처 이미지가 Google(Gemini)로 전송됩니다. 계속할까요?')) return;
   const apiKey = apiKeyInput.value.trim();
 
   if (!apiKey) {
@@ -444,7 +537,7 @@ btnExtractDates.addEventListener('click', async () => {
   }
 
   try {
-    setProgress(true, '이미지에서 날짜 헤더를 추출하는 중입니다 (Gemini API 호출)...', btnExtractDates);
+    setProgress(true, '이미지에서 날짜 헤더를 추출하는 중입니다 (Gemini API 호출)...', btnExtractDatesAI);
 
     const genAI = new GoogleGenerativeAI(apiKey);
     const model = genAI.getGenerativeModel({ model: "gemini-4-hydrogen" });
@@ -513,12 +606,12 @@ btnExtractDates.addEventListener('click', async () => {
     renderDateList();
     dateReviewSection.style.display = 'block';
 
-    setProgress(false, '', btnExtractDates);
+    setProgress(false, '', btnExtractDatesAI);
     btnGenerate.disabled = confirmedDates.length === 0;
 
   } catch (error) {
     console.error(error);
-    setProgress(false, '', btnExtractDates);
+    setProgress(false, '', btnExtractDatesAI);
     alert('날짜 추출 중 오류가 발생했습니다: ' + error.message);
   }
 });
@@ -528,13 +621,10 @@ btnExtractDates.addEventListener('click', async () => {
 // 날짜는 이미 1단계에서 사람이 확인/확정했으므로, 여기서는 그 값을 그대로 사용합니다.)
 // =====================================================================================
 btnGenerate.addEventListener('click', async () => {
-  const apiKey = apiKeyInput.value.trim();
   const chartText = chartTextArea.value.trim();
+  const useAi = useAiShortenCheckbox.checked;
+  const apiKey = apiKeyInput.value.trim();
 
-  if (!apiKey) {
-    alert('Gemini API Key를 입력해주세요.');
-    return;
-  }
   if (!chartText) {
     alert('차트 복사 텍스트를 입력해주세요.');
     return;
@@ -548,109 +638,53 @@ btnGenerate.addEventListener('click', async () => {
     alert('비어있는 날짜 항목이 있습니다. 값을 채우거나 해당 항목을 삭제해주세요.');
     return;
   }
+  if (useAi && !apiKey) {
+    alert('"AI로 짧게 줄이기"를 쓰려면 Gemini API Key를 입력해주세요. (끄면 API 없이 이 PC에서만 정리합니다.)');
+    return;
+  }
 
-  if (saveKeyCheckbox.checked) {
-    localStorage.setItem('ortho_gemini_api_key', apiKey);
-  } else {
-    localStorage.removeItem('ortho_gemini_api_key');
+  if (useAi) {
+    if (saveKeyCheckbox.checked) {
+      localStorage.setItem('ortho_gemini_api_key', apiKey);
+    } else {
+      localStorage.removeItem('ortho_gemini_api_key');
+    }
   }
 
   try {
-    setProgress(true, '차트 텍스트를 방문 단위로 정리하는 중입니다 (Gemini API 호출)...', btnGenerate);
-
-    const genAI = new GoogleGenerativeAI(apiKey);
-    const model = genAI.getGenerativeModel({ model: "gemini-4-hydrogen" });
-
-    // AI가 치식을 변환하지 않고 그대로 반환하도록 프롬프트 공백 및 지시문 최적화
-    // ※ 여기서는 날짜를 전혀 다루지 않습니다. 차트 텍스트와 캡처 이미지의 진료 기록
-    //   개수가 서로 다를 수 있어서(한쪽이 더 최근 기록까지 포함하는 등), 텍스트 블록
-    //   개수를 날짜 개수에 강제로 맞추면 오히려 왜곡이 생길 수 있기 때문입니다.
-    //   날짜는 1단계에서 확정한 confirmedDates와 여기서 나온 블록을 앞에서부터
-    //   순서대로 매칭하는 방식(mergeDatesAndBlocks)으로 별도 처리합니다.
-    const prompt = `
-당신은 한국 치과 교정과의 숙련된 임상 기록 정리 전문가입니다.
-아래 EMR 차트 텍스트(날짜 제외, 오름차순 정렬됨)를 진료 방문 단위로 나누고, 손글씨로 작성하던 'Debonding Sheet(DB Sheet)' 스타일로 간결하게 정리해주세요. 날짜는 신경 쓰지 마세요 — 텍스트에 날짜가 없으므로 내용 정리에만 집중하세요.
-
-■ 복사한 차트 텍스트:
-"""
-${chartText}
-"""
-
-■ 작업 지침
-[1] 블록 분리
-- 텍스트에는 EMR 원본의 섹션 헤더(■ 주관적 소견 / ■ 객관적 소견 / ■ 치료 및 경과 / ■ 진단명 / ■ 진료계획 / ■ 기타 등)가 그대로 남아있습니다.
-- ★블록 경계 판단 기준(가장 신뢰할 수 있는 기준): "■ 진단명"(그리고 그 아래 "Malocclusion, unspecified <...>" 문구)은 예외 없이 모든 블록에 정확히 한 번씩 등장합니다. "■ 기타"나 "* 예진자 : ..." 줄은 없는 블록도 있으니 블록의 끝을 판단하는 기준으로 삼지 마세요.
-- 한 블록 안에서의 순서는 다음과 같습니다: (■ 주관적 소견/■ 객관적 소견/■ 치료 및 경과 등 실제 진료 내용) → ■ 진단명 → (있는 경우) ■ 진료계획 → (있는 경우) ■ 기타. 즉 "■ 진단명"은 그 블록 진료 내용의 뒤에 나오며, 진료계획과 기타는 진단명보다도 더 뒤(같은 블록 안)에 이어집니다.
-- 블록을 나누는 실제 방법: "■ 진단명"이 나오면 그 블록의 핵심 내용은 끝난 것이지만, 바로 다음 블록으로 넘어가지 말고 이어지는 (있는 경우) 진료계획·기타까지 같은 블록으로 포함하세요. 그런 다음, 그 뒤에 다시 새로운 진료 내용 섹션(■ 주관적 소견/■ 객관적 소견/■ 치료 및 경과 등)이 나오는 지점부터를 다음 블록의 시작으로 보세요.
-- ★주의(오분류 방지, 매우 중요): "■ 진료계획"과 그 아래 "n)"/"nn)" 줄들은 그 계획을 세운 "당일" 방문(직전의 ■ 진단명·진료 내용과 같은 블록)에 반드시 포함되어야 합니다. "다음 방문에 할 일"이라는 내용이라고 해서 다음 블록(다음 날짜)으로 옮기면 안 됩니다.
-- 블록 개수를 특정 숫자에 맞출 필요는 없습니다. 텍스트 자체의 방문 구분을 있는 그대로 반영하세요.
-- 나눈 순서(=시간 오름차순)를 그대로 유지하세요.
-
-[2] 기록 형식 — 반드시 아래 형식을 따르세요:
-
-● 일반 진료 내원:
-- S) 있을 때만 작성 (주관적 소견 = 환자가 말한 증상)
-- O) 있을 때만 작성 (객관적 소견 = 임상가가 관찰한 소견)
-- Tx) 반드시 작성 (치료 처치 내용)
-  → Tx) 내용이 없으면 해당 섹션 생략
-- N) 다음 진료 계획(원본의 'n)' 등)
-- NN) 다다음 진료 계획(원본의 'nn)' 등)
-
-● 첫 내원 / 진단 차트 (Record taking, A-record, 진단명 결정 등이 포함된 경우):
-- C.C) 주 호소
-- PI) 현병력 요약
-- [Tx Plan] 치료 계획
-- Tx) 있을 때만 작성
-
-[3] 작성 스타일 — 손글씨 DB sheet처럼 극도로 간결하게:
-- 줄글 금지. 항목 당 짧은 키워드/구절 위주로 작성.
-- 진단명 반복 제거.
-- 예진자/주치의 등 행정 정보 제거.
-- 치료 및 경과에서 Record taking 내용 제거. (A-record taking (initial)은 놔두기)
-- 첫 방문이나 교정 시작 전의 현병력의 [Problem list]는 줄이지 말고 차트 텍스트 그대로 유지.
-- ★핵심 지시사항: 텍스트에 포함된 치식 기호(예: {치식:7|||})는 절대 풀어서 쓰거나 변환하지 말고, 기호와 중괄호를 포함해 원본 형태 그대로 출력하세요.
-- 교정 약어 유지(NT, SS, TMA, PC, fig, el, bkt, del, imp, r/v 등)
-- Elastic: "El. {치식:7|7|4|4} 3/16 med." 형식.
-
-■ 출력 JSON 형식(순수 JSON만 반환, 다른 설명/코드블록 금지) — 날짜 필드 없이, 방문 순서대로 나열한 배열:
-{
-  "blocks": [
-    "S) 불편함 없음\\nTx) {치식:7|||} bkt re-bonding, Upper NT 교체\\nN) {치식:|4||} ext 고려",
-    "Tx) ..."
-  ]
-}
-    `;
-
-    // 기존 코드:
-    // const result = await model.generateContent([prompt]);
-
-    // 수정할 코드:
-    const result = await generateContentWithRetry(model, [prompt]);
-    let responseText = result.response.text().trim();
-
-    if (responseText.startsWith('```json')) {
-      responseText = responseText.substring(7);
-    }
-    if (responseText.endsWith('```')) {
-      responseText = responseText.substring(0, responseText.length - 3);
-    }
-    responseText = responseText.trim();
-
-    let parsed;
-    try {
-      parsed = JSON.parse(responseText);
-    } catch (parseErr) {
-      console.error('JSON 파싱 오류. 응답 원본:', responseText);
-      throw new Error('API가 올바른 JSON 형식을 반환하지 않았습니다. 원본 응답을 확인해주세요.');
+    // ① 규칙 기반 정리 (이 PC 안에서만 처리)
+    setProgress(true, '차트 텍스트를 방문 단위로 정리하는 중입니다 (PC에서 처리)...', btnGenerate);
+    const localBlocks = parseChartText(chartText);
+    if (localBlocks.length === 0) {
+      throw new Error('차트 텍스트에서 "■" 섹션 헤더를 찾지 못했습니다. EMR에서 복사한 원문 그대로 붙여넣어 주세요.');
     }
 
-    if (!Array.isArray(parsed.blocks)) {
-      throw new Error('blocks 배열을 찾을 수 없습니다. 원본 응답을 확인해주세요.');
+    // ② (선택) AI로 짧게 줄이기 — 정리된 블록만 전송 (날짜·이미지·예진자 정보는 보내지 않음)
+    let blocks = localBlocks;
+    let aiNote = '';
+    if (useAi) {
+      progressText.innerText = '정리된 내용을 짧게 줄이는 중입니다 (Gemini API 호출)...';
+      try {
+        const shortened = await shortenBlocksWithAI(apiKey, localBlocks);
+        let kept = 0;
+        blocks = localBlocks.map((orig, i) => {
+          const s = shortened[i];
+          if (typeof s === 'string' && s.trim() && sameToothTags(orig, s)) return s;
+          kept++;
+          return orig; // 치식이 바뀌었거나 빠졌으면 원래 정리본을 그대로 사용
+        });
+        if (kept > 0) {
+          aiNote = `\n\nℹ️ ${kept}건은 AI 결과에서 치식 표기가 바뀌거나 빠져서, PC에서 정리한 원본을 그대로 넣었습니다.`;
+        }
+      } catch (aiErr) {
+        console.error(aiErr);
+        aiNote = `\n\n⚠️ AI로 줄이기에 실패해 PC에서 정리한 결과를 그대로 사용했습니다: ${aiErr.message}`;
+      }
     }
 
     // 확정된 날짜 목록과 텍스트 블록을 앞에서부터(=가장 오래된 기록부터) 순서대로 매칭.
     // 둘 중 하나가 더 최근 기록까지 포함해 개수가 달라도, 시작점은 같다는 전제를 이용합니다.
-    const { timeline, unusedDates, blocksWithoutDate } = mergeDatesAndBlocks(confirmedDates, parsed.blocks);
+    const { timeline, unusedDates, blocksWithoutDate } = mergeDatesAndBlocks(confirmedDates, blocks);
 
     extractedData = { timeline };
 
@@ -668,7 +702,7 @@ ${chartText}
       mismatchMsg += `\n\n⚠️ 확정한 날짜 중 ${unusedDates.length}건(${unusedDates.join(', ')})은 대응하는 텍스트 기록을 찾지 못해 사용되지 않았습니다(캡처본에만 있는 더 최근 날짜로 보임). 차트 텍스트를 더 최근 기록까지 포함해서 다시 붙여넣어야 할 수 있습니다.`;
     }
 
-    alert('DB sheet 데이터 추출이 완료되었습니다! 프리뷰를 검토하고 워드 파일을 다운로드하세요.' + mismatchMsg);
+    alert('DB sheet 데이터 추출이 완료되었습니다! 프리뷰를 검토하고 워드 파일을 다운로드하세요.' + mismatchMsg + aiNote);
 
   } catch (error) {
     console.error(error);
